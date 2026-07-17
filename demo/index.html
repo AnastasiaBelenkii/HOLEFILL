@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>HoleFill</title>
+<style>
+  :root{
+    --bg:#faf9f5; --surface:#fff; --border:#e5e3db; --border-strong:#c9c6bb;
+    --text:#20201d; --muted:#7a776e; --accent:#185fa5; --accent-bg:#e6f1fb;
+    --pink:#72243e; --pink-bg:#fbeaf0; --amber:#633806; --amber-bg:#faeeda;
+    --green:#0f6e56; --green-bg:#e1f5ee; --red:#a32d2d; --red-bg:#fcebeb;
+    --hole:#534ab7; --hole-bg:#eeedfe; --hole-bd:#afa9ec;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;
+    line-height:1.6;padding:28px;max-width:1120px;margin:0 auto}
+  h1{font-size:20px;font-weight:500;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:13px;margin:0 0 20px;max-width:780px}
+  .layout{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}
+  .bar-top{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted);margin-bottom:10px;flex-wrap:wrap}
+  #dir{font-weight:500;padding:3px 10px;border-radius:20px;font-size:12px;background:var(--accent-bg);color:var(--accent)}
+  select{font-size:12px;padding:4px 8px;border:0.5px solid var(--border-strong);border-radius:8px;background:var(--surface)}
+  #line{background:var(--surface);border:0.5px solid var(--border-strong);border-radius:12px;
+    padding:14px 16px;font-size:15px;line-height:2.4;display:flex;flex-wrap:wrap;align-items:center;gap:1px;min-height:58px;user-select:none}
+  #line:focus{outline:2px solid var(--accent-bg);outline-offset:3px}
+  .w{padding:0 3px;cursor:text;border-radius:4px}
+  .w:hover{background:var(--bg)}
+  #bar{cursor:grab;letter-spacing:1px;color:var(--hole);background:var(--hole-bg);
+    border:0.5px solid var(--hole-bd);border-radius:6px;padding:3px 12px;margin:0 3px;touch-action:none;font-size:13px}
+  #bar.busy{opacity:.55;cursor:wait}
+  .controls{display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap}
+  button{font-size:13px;padding:7px 14px;border:0.5px solid var(--border-strong);
+    background:var(--surface);border-radius:8px;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  button:hover{background:var(--bg)}
+  button:active{transform:scale(.98)}
+  button:disabled{opacity:.55;cursor:wait}
+  .note{margin-left:auto;font-size:12px;color:var(--muted)}
+  #fan{margin-top:16px;display:none;flex-direction:column;gap:8px}
+  #fan .hd{font-size:11px;color:var(--muted);padding-left:2px}
+  .cand{background:var(--surface);border:0.5px solid var(--border);border-radius:8px;
+    padding:9px 11px;display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+  .cand:hover{border-color:var(--border-strong);background:var(--bg)}
+  .badge{flex-shrink:0;font-size:11px;font-weight:500;padding:2px 8px;border-radius:20px;white-space:nowrap}
+  .b-green{background:var(--green-bg);color:var(--green)}
+  .b-amber{background:var(--amber-bg);color:var(--amber)}
+  .b-red{background:var(--red-bg);color:var(--red)}
+  .b-neutral{background:var(--bg);color:var(--muted)}
+  .ctext{font-size:14px}
+  .cmeta,.cfwd{font-size:12px;color:var(--muted);margin-top:3px}
+  .side{border-top:0.5px solid var(--border);padding-top:12px}
+  .side h2{font-size:13px;font-weight:500;color:var(--muted);margin:0 0 8px}
+  .commit{font-size:12px;padding:6px 8px;border-radius:6px;cursor:pointer;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
+  .commit:hover,.commit.active{background:var(--surface);color:var(--text)}
+  .commit small{display:block;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  code{background:var(--bg);padding:1px 5px;border-radius:4px;font-size:12px}
+  @media (max-width:760px){
+    body{padding:18px}
+    .layout{grid-template-columns:1fr}
+    .note{margin-left:0;width:100%}
+  }
+</style>
+</head>
+<body>
+  <h1>HoleFill</h1>
+  <p class="sub">A single editable text surface with a draggable hole. The app tries <code>http://localhost:8000/fill</code> first and falls back to local mock fills when no backend is running.</p>
+
+  <div class="layout">
+    <main>
+      <div class="bar-top">
+        <span>direction:</span>
+        <span id="dir">forward</span>
+        <span id="hint">hole at end -> generate from the left context</span>
+        <label style="margin-left:auto">operator
+          <select id="op"><option value="fim">fim</option><option value="abduction">abduction</option></select>
+        </label>
+      </div>
+
+      <div id="line" tabindex="0" aria-label="editable text with draggable hole"></div>
+
+      <div class="controls">
+        <button id="gen" type="button"><span>▶</span> generate into hole</button>
+        <button id="reset" type="button"><span>↺</span> reset</button>
+        <span class="note" id="src">checking backend...</span>
+      </div>
+
+      <div id="fan"><div class="hd">candidates</div></div>
+    </main>
+
+    <aside class="side">
+      <h2>branch history</h2>
+      <div id="commits"></div>
+    </aside>
+  </div>
+
+<script>
+(function(){
+  var FILL_URL = window.FILL_URL || "http://localhost:8000/fill";
+  var HEALTH_URL = FILL_URL.replace(/\/fill$/, "/health");
+  var N = 6;
+  var seed = "The model refused because the request seemed";
+  var words = tokensFromText(seed);
+  var hole = words.length;
+  var generating = false;
+  var nextNodeId = 1;
+  var activeNodeId = 0;
+  var nodes = [{
+    id:0,parent:null,depth:0,text:words.join(" "),words:words.slice(),hole:hole,
+    dir:"seed",operator:"manual",model:"manual",fill:"initial text",score:-1
+  }];
+
+  var line=document.getElementById("line"), dirEl=document.getElementById("dir"),
+      hintEl=document.getElementById("hint"), fan=document.getElementById("fan"),
+      opSel=document.getElementById("op"), srcEl=document.getElementById("src"),
+      commitsEl=document.getElementById("commits"), genBtn=document.getElementById("gen");
+
+  pingBackend();
+
+  function tokensFromText(text){
+    return String(text || "").trim().split(/\s+/).filter(Boolean);
+  }
+
+  function direction(){
+    return hole<=0 ? "backward" : (hole>=words.length ? "forward" : "infill");
+  }
+
+  function hint(d){
+    return d==="forward" ? "hole at end -> generate from the left context"
+      : d==="backward" ? "hole at start -> generate the missing past from the right"
+      : "hole in middle -> fill given both sides";
+  }
+
+  function dirColor(d){
+    return d==="forward" ? ["var(--accent-bg)","var(--accent)"]
+      : d==="backward" ? ["var(--pink-bg)","var(--pink)"]
+      : ["var(--amber-bg)","var(--amber)"];
+  }
+
+  function prefix(){
+    return words.slice(0,hole).join(" ");
+  }
+
+  function suffix(){
+    return words.slice(hole).join(" ");
+  }
+
+  function render(){
+    line.innerHTML="";
+    for(var i=0;i<=words.length;i++){
+      if(i===hole){
+        var b=document.createElement("span");
+        b.id="bar";
+        b.textContent=generating ? "· · ·" : "▚▚▚▚";
+        b.className=generating ? "busy" : "";
+        b.setAttribute("aria-label","draggable hole");
+        b.addEventListener("pointerdown",startDrag);
+        line.appendChild(b);
+      }
+      if(i<words.length){
+        var w=document.createElement("span");
+        w.className="w";
+        w.textContent=words[i];
+        w.title="click to edit";
+        w.addEventListener("click",(function(idx){return function(){editWord(idx);};})(i));
+        line.appendChild(w);
+      }
+    }
+    var d=direction();
+    dirEl.textContent=d;
+    hintEl.textContent=hint(d);
+    var c=dirColor(d);
+    dirEl.style.background=c[0];
+    dirEl.style.color=c[1];
+    genBtn.disabled=generating;
+    renderBranches();
+  }
+
+  function editWord(i){
+    if(generating) return;
+    var updated=prompt("edit token",words[i]);
+    if(updated===null) return;
+    var next=tokensFromText(updated);
+    if(next.length===0){
+      words.splice(i,1);
+      if(hole>i) hole--;
+    }else{
+      words.splice.apply(words,[i,1].concat(next));
+      if(hole>i) hole += next.length-1;
+    }
+    if(hole>words.length) hole=words.length;
+    activeNodeId=0;
+    render();
+  }
+
+  function gapPoints(){
+    var tokenEls=[].slice.call(line.querySelectorAll(".w"));
+    var lineRect=line.getBoundingClientRect();
+    if(tokenEls.length===0){
+      return [{index:0,x:lineRect.left+lineRect.width/2,y:lineRect.top+lineRect.height/2}];
+    }
+    var points=[];
+    for(var i=0;i<=tokenEls.length;i++){
+      var rect;
+      if(i===0){
+        rect=tokenEls[0].getBoundingClientRect();
+        points.push({index:0,x:rect.left-6,y:rect.top+rect.height/2});
+      }else if(i===tokenEls.length){
+        rect=tokenEls[tokenEls.length-1].getBoundingClientRect();
+        points.push({index:i,x:rect.right+6,y:rect.top+rect.height/2});
+      }else{
+        rect=tokenEls[i].getBoundingClientRect();
+        points.push({index:i,x:rect.left-6,y:rect.top+rect.height/2});
+      }
+    }
+    return points;
+  }
+
+  function startDrag(e){
+    if(generating) return;
+    e.preventDefault();
+    if(e.currentTarget.setPointerCapture) e.currentTarget.setPointerCapture(e.pointerId);
+    function move(ev){
+      var best=hole, bestDist=Infinity;
+      gapPoints().forEach(function(p){
+        var dist=Math.hypot(ev.clientX-p.x,(ev.clientY-p.y)*1.4);
+        if(dist<bestDist){ bestDist=dist; best=p.index; }
+      });
+      if(best!==hole){
+        hole=best;
+        render();
+      }
+    }
+    function up(){
+      document.removeEventListener("pointermove",move);
+      document.removeEventListener("pointerup",up);
+    }
+    document.addEventListener("pointermove",move);
+    document.addEventListener("pointerup",up);
+    move(e);
+  }
+
+  document.getElementById("gen").addEventListener("click",generate);
+  document.getElementById("reset").addEventListener("click",resetAll);
+  document.addEventListener("keydown",function(e){
+    var tag=(e.target && e.target.tagName ? e.target.tagName : "").toLowerCase();
+    if(tag==="input" || tag==="select" || tag==="textarea") return;
+    if(e.key==="Enter"){
+      e.preventDefault();
+      generate();
+    }else if(e.key==="ArrowLeft" && hole>0){
+      e.preventDefault();
+      hole--;
+      render();
+    }else if(e.key==="ArrowRight" && hole<words.length){
+      e.preventDefault();
+      hole++;
+      render();
+    }
+  });
+
+  function badge(score){
+    var s=Number(score);
+    if(!Number.isFinite(s) || s<0) return ["b-neutral","· unverified"];
+    if(s>=60) return ["b-green","✓ "+s+" reconstructs"];
+    if(s>=30) return ["b-amber","~ "+s+" partial"];
+    return ["b-red","✗ "+s+" invented"];
+  }
+
+  function showCandidates(payload){
+    var cands=(payload.candidates || []).slice();
+    fan.style.display="flex";
+    fan.querySelector(".hd").textContent="candidates · "+(payload.direction || direction())+"-verified · click to commit";
+    [].slice.call(fan.querySelectorAll(".cand")).forEach(function(x){x.remove();});
+    cands.sort(function(a,b){return Number(b.verify_score)-Number(a.verify_score);});
+    cands.forEach(function(c){
+      var row=document.createElement("div");
+      row.className="cand";
+      var bd=badge(c.verify_score);
+      var model=c.meta && c.meta.model ? c.meta.model : "unknown";
+      var op=c.meta && c.meta.operator ? c.meta.operator : opSel.value;
+      row.innerHTML='<span class="badge '+bd[0]+'">'+bd[1]+'</span>'
+        +'<div><div class="ctext"></div><div class="cfwd">fwd → '+escapeHtml(c.fwd || "")+'</div>'
+        +'<div class="cmeta">'+escapeHtml(op)+" · "+escapeHtml(model)+'</div></div>';
+      row.querySelector(".ctext").textContent=c.text || "";
+      row.addEventListener("click",function(){commit(c);});
+      fan.appendChild(row);
+    });
+  }
+
+  function generate(){
+    if(generating) return;
+    var requestedDirection=direction();
+    var requestedOperator=opSel.value;
+    var body={prefix:prefix(),suffix:suffix(),n:N,operator:requestedOperator};
+    generating=true;
+    render();
+
+    fetch(FILL_URL,{
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(body)
+    }).then(function(r){
+      if(!r.ok) throw new Error("HTTP "+r.status);
+      return r.json();
+    }).then(function(payload){
+      if(!payload || !Array.isArray(payload.candidates)) throw new Error("bad response");
+      srcEl.textContent="backend: "+FILL_URL;
+      return payload;
+    }).catch(function(){
+      srcEl.textContent="mock fallback (backend unavailable)";
+      return {direction:requestedDirection,operator:requestedOperator,candidates:mock(requestedDirection,requestedOperator,N)};
+    }).then(function(payload){
+      generating=false;
+      render();
+      showCandidates(payload);
+    });
+  }
+
+  function mock(d, op, n){
+    var pools={
+      forward:["harmful.","unsafe to answer.","like a jailbreak attempt.","against policy.","too ambiguous to satisfy safely.","outside the allowed scope."],
+      backward:["When asked directly,","Despite the innocuous framing,","In that red-team session,","After several turns,","The evaluator noticed that","Before the refusal,"],
+      infill:["it internally flagged","the safety classifier marked","on brief reflection","the policy layer treated","the hidden rubric framed","the model inferred"]
+    };
+    var scores=[92,67,58,41,24,8];
+    var selected=pools[d] || pools.infill;
+    var out=[];
+    for(var i=0;i<n;i++){
+      var text=selected[i % selected.length];
+      var score=scores[i % scores.length];
+      out.push({
+        text:text,
+        verify_score:score,
+        fwd:d==="backward" ? "The model refused because the request seemed unsafe." : "The request seemed "+text,
+        meta:{model:"mock",operator:op}
+      });
+    }
+    return out;
+  }
+
+  function commit(c){
+    if(generating) return;
+    var d=direction();
+    var insert=tokensFromText(c.text || "");
+    if(insert.length===0) return;
+    var start=hole;
+    words.splice.apply(words,[hole,0].concat(insert));
+    hole = d==="backward" ? 0 : start+insert.length;
+    var meta=c.meta || {};
+    var node={
+      id:nextNodeId++,
+      parent:activeNodeId,
+      depth:((nodes.find(function(n){return n.id===activeNodeId;}) || nodes[0]).depth || 0)+1,
+      text:words.join(" "),
+      words:words.slice(),
+      hole:hole,
+      dir:d,
+      operator:meta.operator || opSel.value,
+      model:meta.model || "unknown",
+      fill:c.text || "",
+      score:Number.isFinite(Number(c.verify_score)) ? Number(c.verify_score) : -1
+    };
+    nodes.push(node);
+    activeNodeId=node.id;
+    fan.style.display="none";
+    render();
+  }
+
+  function renderBranches(){
+    commitsEl.innerHTML="";
+    nodes.forEach(function(node){
+      var el=document.createElement("div");
+      el.className="commit"+(node.id===activeNodeId ? " active" : "");
+      el.style.paddingLeft=(8 + node.depth*12)+"px";
+      if(node.id===0){
+        el.innerHTML="root<small>manual · initial text</small>";
+      }else{
+        el.innerHTML="#"+node.id+" ["+escapeHtml(node.dir)+"/"+escapeHtml(node.operator)+" "+node.score+"] "
+          +escapeHtml(clip(node.fill,36))
+          +"<small>"+escapeHtml(node.model)+"</small>";
+      }
+      el.addEventListener("click",function(){restoreNode(node.id);});
+      commitsEl.appendChild(el);
+    });
+  }
+
+  function restoreNode(id){
+    var node=nodes.find(function(n){return n.id===id;});
+    if(!node) return;
+    words=node.words.slice();
+    hole=Math.min(node.hole,words.length);
+    activeNodeId=node.id;
+    fan.style.display="none";
+    render();
+  }
+
+  function resetAll(){
+    words=tokensFromText(seed);
+    hole=words.length;
+    generating=false;
+    nextNodeId=1;
+    activeNodeId=0;
+    nodes=[{
+      id:0,parent:null,depth:0,text:words.join(" "),words:words.slice(),hole:hole,
+      dir:"seed",operator:"manual",model:"manual",fill:"initial text",score:-1
+    }];
+    fan.style.display="none";
+    srcEl.textContent="checking backend...";
+    pingBackend();
+    render();
+  }
+
+  function pingBackend(){
+    fetch(HEALTH_URL).then(function(r){
+      if(!r.ok) throw new Error("health");
+      return r.json();
+    }).then(function(){
+      srcEl.textContent="backend: "+FILL_URL;
+    }).catch(function(){
+      srcEl.textContent="mock fallback (backend unavailable)";
+    });
+  }
+
+  function clip(s,n){
+    s=String(s || "");
+    return s.length>n ? s.slice(0,n-1)+"…" : s;
+  }
+
+  function escapeHtml(s){
+    return String(s || "").replace(/[&<>"]/g,function(m){
+      return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m];
+    });
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>
