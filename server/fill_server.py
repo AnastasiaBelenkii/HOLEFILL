@@ -32,7 +32,8 @@ FIM_BACKEND = os.getenv("FIM_BACKEND", "remote").strip().lower()
 if FIM_BACKEND not in {"remote", "local", "stub"}:
     raise RuntimeError("FIM_BACKEND must be one of: remote, local, stub")
 
-REMOTE_FIM_PROVIDER = os.getenv("REMOTE_FIM_PROVIDER", "openai_compatible").strip().lower()
+REMOTE_FIM_PROVIDER = os.getenv("REMOTE_FIM_PROVIDER", "openai_compatible").strip().lower().replace("-", "_")
+REMOTE_FIM_PROVIDERS = {"openai_compatible", "deepseek", "mistral"}
 REMOTE_FIM_BASE_URL = os.getenv("REMOTE_FIM_BASE_URL", "").strip().rstrip("/")
 REMOTE_FIM_API_KEY = os.getenv("REMOTE_FIM_API_KEY", "")
 REMOTE_FIM_MODEL = os.getenv("REMOTE_FIM_MODEL", FIM_MODEL).strip()
@@ -155,51 +156,111 @@ def op_fim(prefix: str, suffix: str, n: int, max_tokens: int) -> list[str]:
 
 
 def _op_fim_remote(prefix: str, suffix: str, n: int, max_tokens: int) -> list[str]:
-    prompt = _fim_prompt(
-        prefix,
-        suffix,
-        tokenizer=None,
-        model_name=_active_fim_model_name(),
-        use_chat_template=False,
-    )
-    raw_texts = _remote_fim_complete(prompt=prompt, n=n, max_tokens=max_tokens)
+    raw_texts = _remote_fim_complete(prefix=prefix, suffix=suffix, n=n, max_tokens=max_tokens)
     cleaned = [_clean_generated_middle(text) for text in raw_texts]
     return _ensure_count(cleaned, prefix, suffix, n, "fim")
 
 
-def _remote_fim_complete(*, prompt: str, n: int, max_tokens: int) -> list[str]:
-    if REMOTE_FIM_PROVIDER != "openai_compatible":
-        raise RuntimeError(
-            f"Unsupported REMOTE_FIM_PROVIDER={REMOTE_FIM_PROVIDER!r}; "
-            "only 'openai_compatible' is currently implemented"
+def _remote_fim_complete(*, prefix: str, suffix: str, n: int, max_tokens: int) -> list[str]:
+    _require_remote_fim_config()
+
+    if REMOTE_FIM_PROVIDER == "openai_compatible":
+        prompt = _fim_prompt(
+            prefix,
+            suffix,
+            tokenizer=None,
+            model_name=_active_fim_model_name(),
+            use_chat_template=False,
         )
+        return _remote_fim_post_once(
+            _remote_openai_completions_url(),
+            {
+                "model": REMOTE_FIM_MODEL,
+                "prompt": prompt,
+                "n": n,
+                "max_tokens": max_tokens,
+                "temperature": FIM_TEMPERATURE,
+                "top_p": FIM_TOP_P,
+                "stream": False,
+            },
+        )
+
+    if REMOTE_FIM_PROVIDER == "deepseek":
+        return _remote_fim_post_repeated(
+            _remote_deepseek_completions_url(),
+            _remote_native_fim_payload(prefix, suffix, max_tokens),
+            n,
+        )
+
+    if REMOTE_FIM_PROVIDER == "mistral":
+        return _remote_fim_post_repeated(
+            _remote_mistral_fim_url(),
+            _remote_native_fim_payload(prefix, suffix, max_tokens),
+            n,
+        )
+
+    supported = ", ".join(sorted(REMOTE_FIM_PROVIDERS))
+    raise RuntimeError(f"Unsupported REMOTE_FIM_PROVIDER={REMOTE_FIM_PROVIDER!r}; expected one of: {supported}")
+
+
+def _require_remote_fim_config() -> None:
+    if REMOTE_FIM_PROVIDER not in REMOTE_FIM_PROVIDERS:
+        supported = ", ".join(sorted(REMOTE_FIM_PROVIDERS))
+        raise RuntimeError(f"Unsupported REMOTE_FIM_PROVIDER={REMOTE_FIM_PROVIDER!r}; expected one of: {supported}")
     if not REMOTE_FIM_BASE_URL:
         raise RuntimeError("REMOTE_FIM_BASE_URL is required when FIM_BACKEND=remote")
     if not REMOTE_FIM_MODEL:
         raise RuntimeError("REMOTE_FIM_MODEL is required when FIM_BACKEND=remote")
 
+
+def _remote_native_fim_payload(prefix: str, suffix: str, max_tokens: int) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": REMOTE_FIM_MODEL,
+        "prompt": prefix,
+        "max_tokens": max_tokens,
+        "temperature": FIM_TEMPERATURE,
+        "top_p": FIM_TOP_P,
+        "stream": False,
+    }
+    if suffix:
+        payload["suffix"] = suffix
+    return payload
+
+
+def _remote_fim_post_repeated(url: str, payload: dict[str, Any], n: int) -> list[str]:
+    texts: list[str] = []
+    for _ in range(n):
+        texts.extend(_remote_fim_post_once(url, dict(payload)))
+        if len(texts) >= n:
+            break
+    return texts
+
+
+def _remote_fim_post_once(url: str, payload: dict[str, Any]) -> list[str]:
     import httpx
 
-    headers = {"Content-Type": "application/json"}
-    if REMOTE_FIM_API_KEY:
-        headers["Authorization"] = f"Bearer {REMOTE_FIM_API_KEY}"
-
     response = httpx.post(
-        _remote_fim_completions_url(),
-        headers=headers,
-        json={
-            "model": REMOTE_FIM_MODEL,
-            "prompt": prompt,
-            "n": n,
-            "max_tokens": max_tokens,
-            "temperature": FIM_TEMPERATURE,
-            "top_p": FIM_TOP_P,
-            "stream": False,
-        },
+        url,
+        headers=_remote_fim_headers(),
+        json=payload,
         timeout=REMOTE_FIM_TIMEOUT,
     )
     response.raise_for_status()
     data = response.json()
+    return _remote_fim_texts(data)
+
+
+def _remote_fim_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if REMOTE_FIM_API_KEY:
+        headers["Authorization"] = f"Bearer {REMOTE_FIM_API_KEY}"
+    return headers
+
+
+def _remote_fim_texts(data: Any) -> list[str]:
+    if not isinstance(data, dict):
+        raise RuntimeError("Remote FIM response was not a JSON object")
+
     choices = data.get("choices")
     if not isinstance(choices, list):
         raise RuntimeError("Remote FIM response did not include a choices array")
@@ -213,12 +274,18 @@ def _remote_fim_complete(*, prompt: str, n: int, max_tokens: int) -> list[str]:
             message = choice.get("message")
             if isinstance(message, dict):
                 text = message.get("content")
+                if isinstance(text, list):
+                    text = "".join(
+                        str(part.get("text", ""))
+                        for part in text
+                        if isinstance(part, dict) and part.get("type") in {None, "text"}
+                    )
         if text is not None:
             texts.append(str(text))
     return texts
 
 
-def _remote_fim_completions_url() -> str:
+def _remote_openai_completions_url() -> str:
     if REMOTE_FIM_BASE_URL.endswith("/completions"):
         return REMOTE_FIM_BASE_URL
     if REMOTE_FIM_BASE_URL.endswith("/v1"):
@@ -226,8 +293,28 @@ def _remote_fim_completions_url() -> str:
     return f"{REMOTE_FIM_BASE_URL}/v1/completions"
 
 
+def _remote_deepseek_completions_url() -> str:
+    if REMOTE_FIM_BASE_URL.endswith("/completions"):
+        return REMOTE_FIM_BASE_URL
+    if REMOTE_FIM_BASE_URL == "https://api.deepseek.com":
+        return f"{REMOTE_FIM_BASE_URL}/beta/completions"
+    return f"{REMOTE_FIM_BASE_URL}/completions"
+
+
+def _remote_mistral_fim_url() -> str:
+    if REMOTE_FIM_BASE_URL.endswith("/fim/completions"):
+        return REMOTE_FIM_BASE_URL
+    if REMOTE_FIM_BASE_URL.endswith("/v1"):
+        return f"{REMOTE_FIM_BASE_URL}/fim/completions"
+    return f"{REMOTE_FIM_BASE_URL}/v1/fim/completions"
+
+
 def _remote_fim_configured() -> bool:
-    return bool(REMOTE_FIM_BASE_URL and REMOTE_FIM_MODEL)
+    return bool(
+        REMOTE_FIM_PROVIDER in REMOTE_FIM_PROVIDERS
+        and REMOTE_FIM_BASE_URL
+        and REMOTE_FIM_MODEL
+    )
 
 
 def _op_fim_transformers(prefix: str, suffix: str, n: int, max_tokens: int) -> list[str]:

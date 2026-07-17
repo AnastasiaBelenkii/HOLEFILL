@@ -65,9 +65,9 @@ cd server
 python -m pip install -r requirements.txt
 
 export FIM_BACKEND=remote
-export REMOTE_FIM_PROVIDER=openai_compatible
-export REMOTE_FIM_BASE_URL="https://your-fim-gateway.example/v1"
-export REMOTE_FIM_MODEL="your-fim-model"
+export REMOTE_FIM_PROVIDER=deepseek
+export REMOTE_FIM_BASE_URL="https://api.deepseek.com/beta"
+export REMOTE_FIM_MODEL="deepseek-v4-pro"
 export REMOTE_FIM_API_KEY="..."      # omit only if your gateway does not require it
 
 export ANTHROPIC_API_KEY="..."       # enables abduction and verification
@@ -77,19 +77,27 @@ export JUDGE_MODEL="claude-haiku-4-5-20251001"
 uvicorn fill_server:app --reload --port 8000
 ```
 
-The remote FIM backend posts an OpenAI-compatible completions request to
-`/v1/completions` with `model`, `prompt`, `n`, `max_tokens`, `temperature`, and
-`top_p`. If `REMOTE_FIM_BASE_URL` already ends in `/v1` or `/completions`, the
-server preserves that shape.
+Supported `REMOTE_FIM_PROVIDER` values:
 
-The prompt sent to the remote model is:
+- `deepseek`: posts native FIM requests to `/completions` using separate
+  `prompt` and `suffix` fields. Use `REMOTE_FIM_BASE_URL=https://api.deepseek.com/beta`.
+- `mistral`: posts native FIM requests to `/v1/fim/completions` using separate
+  `prompt` and `suffix` fields. Use `REMOTE_FIM_BASE_URL=https://api.mistral.ai`
+  and `REMOTE_FIM_MODEL=codestral-latest`.
+- `openai_compatible`: posts one sentinel-token prompt to `/v1/completions`
+  with `model`, `prompt`, `n`, `max_tokens`, `temperature`, and `top_p`. If
+  `REMOTE_FIM_BASE_URL` already ends in `/v1` or `/completions`, the server
+  preserves that shape.
+
+For `openai_compatible`, the prompt sent to the remote model is:
 
 ```text
 <|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>
 ```
 
-Real remote FIM requires a model endpoint that understands the configured FIM
-sentinel format. Override the sentinels when using another model family:
+Real `openai_compatible` remote FIM requires a model endpoint that understands
+the configured FIM sentinel format. Override the sentinels when using another
+model family:
 
 Set these in the backend environment:
 
