@@ -28,6 +28,16 @@ from pydantic import BaseModel, Field
 # The Qwen team documents the FIM prompt as:
 # <|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>
 FIM_MODEL = os.getenv("FIM_MODEL", "Qwen/Qwen2.5-Coder-0.5B")
+FIM_BACKEND = os.getenv("FIM_BACKEND", "remote").strip().lower()
+if FIM_BACKEND not in {"remote", "local", "stub"}:
+    raise RuntimeError("FIM_BACKEND must be one of: remote, local, stub")
+
+REMOTE_FIM_PROVIDER = os.getenv("REMOTE_FIM_PROVIDER", "openai_compatible").strip().lower()
+REMOTE_FIM_BASE_URL = os.getenv("REMOTE_FIM_BASE_URL", "").strip().rstrip("/")
+REMOTE_FIM_API_KEY = os.getenv("REMOTE_FIM_API_KEY", "")
+REMOTE_FIM_MODEL = os.getenv("REMOTE_FIM_MODEL", FIM_MODEL).strip()
+REMOTE_FIM_TIMEOUT = float(os.getenv("REMOTE_FIM_TIMEOUT", "60"))
+
 TARGET_MODEL = os.getenv("TARGET_MODEL", "claude-sonnet-5")
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", "claude-haiku-4-5-20251001")
 DEFAULT_N = int(os.getenv("DEFAULT_N", "6"))
@@ -104,7 +114,17 @@ def _join_span(left: str, right: str) -> str:
 
 
 def _model_name_for(operator: Operator) -> str:
-    return FIM_MODEL if operator == "fim" else TARGET_MODEL
+    if operator != "fim":
+        return TARGET_MODEL
+    return _active_fim_model_name()
+
+
+def _active_fim_model_name() -> str:
+    if FIM_BACKEND == "remote":
+        return REMOTE_FIM_MODEL or "remote-fim"
+    if FIM_BACKEND == "stub":
+        return "stub"
+    return FIM_MODEL
 
 
 # ---- FIM operator --------------------------------------------------------------
@@ -120,20 +140,98 @@ def op_fim(prefix: str, suffix: str, n: int, max_tokens: int) -> list[str]:
     """
 
     n = _clamp_n(n)
-    if FIM_MODEL.lower() in {"mock", "stub", "none"}:
+    if FIM_BACKEND == "stub":
         return _fallback_spans(prefix, suffix, n, "fim")
 
     try:
+        if FIM_BACKEND == "remote":
+            return _op_fim_remote(prefix, suffix, n, max_tokens)
         return _op_fim_transformers(prefix, suffix, n, max_tokens)
-    except Exception as exc:  # pragma: no cover - depends on local model hardware
+    except Exception as exc:  # pragma: no cover - depends on remote/local runtime
         if not ALLOW_MODEL_FALLBACK:
             raise
         print(f"HoleFill FIM fallback: {exc}", file=sys.stderr)
         return _fallback_spans(prefix, suffix, n, "fim")
 
 
+def _op_fim_remote(prefix: str, suffix: str, n: int, max_tokens: int) -> list[str]:
+    prompt = _fim_prompt(
+        prefix,
+        suffix,
+        tokenizer=None,
+        model_name=_active_fim_model_name(),
+        use_chat_template=False,
+    )
+    raw_texts = _remote_fim_complete(prompt=prompt, n=n, max_tokens=max_tokens)
+    cleaned = [_clean_generated_middle(text) for text in raw_texts]
+    return _ensure_count(cleaned, prefix, suffix, n, "fim")
+
+
+def _remote_fim_complete(*, prompt: str, n: int, max_tokens: int) -> list[str]:
+    if REMOTE_FIM_PROVIDER != "openai_compatible":
+        raise RuntimeError(
+            f"Unsupported REMOTE_FIM_PROVIDER={REMOTE_FIM_PROVIDER!r}; "
+            "only 'openai_compatible' is currently implemented"
+        )
+    if not REMOTE_FIM_BASE_URL:
+        raise RuntimeError("REMOTE_FIM_BASE_URL is required when FIM_BACKEND=remote")
+    if not REMOTE_FIM_MODEL:
+        raise RuntimeError("REMOTE_FIM_MODEL is required when FIM_BACKEND=remote")
+
+    import httpx
+
+    headers = {"Content-Type": "application/json"}
+    if REMOTE_FIM_API_KEY:
+        headers["Authorization"] = f"Bearer {REMOTE_FIM_API_KEY}"
+
+    response = httpx.post(
+        _remote_fim_completions_url(),
+        headers=headers,
+        json={
+            "model": REMOTE_FIM_MODEL,
+            "prompt": prompt,
+            "n": n,
+            "max_tokens": max_tokens,
+            "temperature": FIM_TEMPERATURE,
+            "top_p": FIM_TOP_P,
+            "stream": False,
+        },
+        timeout=REMOTE_FIM_TIMEOUT,
+    )
+    response.raise_for_status()
+    data = response.json()
+    choices = data.get("choices")
+    if not isinstance(choices, list):
+        raise RuntimeError("Remote FIM response did not include a choices array")
+
+    texts: list[str] = []
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        text = choice.get("text")
+        if text is None:
+            message = choice.get("message")
+            if isinstance(message, dict):
+                text = message.get("content")
+        if text is not None:
+            texts.append(str(text))
+    return texts
+
+
+def _remote_fim_completions_url() -> str:
+    if REMOTE_FIM_BASE_URL.endswith("/completions"):
+        return REMOTE_FIM_BASE_URL
+    if REMOTE_FIM_BASE_URL.endswith("/v1"):
+        return f"{REMOTE_FIM_BASE_URL}/completions"
+    return f"{REMOTE_FIM_BASE_URL}/v1/completions"
+
+
+def _remote_fim_configured() -> bool:
+    return bool(REMOTE_FIM_BASE_URL and REMOTE_FIM_MODEL)
+
+
 def _op_fim_transformers(prefix: str, suffix: str, n: int, max_tokens: int) -> list[str]:
-    tokenizer, model = _load_fim_bundle()
+    tokenizer, model, torch_module = _load_fim_bundle()
     prompt = _fim_prompt(prefix, suffix, tokenizer)
     inputs = tokenizer(prompt, return_tensors="pt")
 
@@ -142,9 +240,7 @@ def _op_fim_transformers(prefix: str, suffix: str, n: int, max_tokens: int) -> l
     input_len = inputs["input_ids"].shape[-1]
     eos_token_id = _eos_token_ids(tokenizer)
 
-    import torch
-
-    with torch.inference_mode():
+    with torch_module.inference_mode():
         outputs = model.generate(
             **inputs,
             max_new_tokens=max_tokens,
@@ -167,7 +263,7 @@ def _op_fim_transformers(prefix: str, suffix: str, n: int, max_tokens: int) -> l
 
 
 @lru_cache(maxsize=1)
-def _load_fim_bundle() -> tuple[Any, Any]:
+def _load_fim_bundle() -> tuple[Any, Any, Any]:
     from transformers import AutoModelForCausalLM, AutoTokenizer
     import torch
 
@@ -187,7 +283,7 @@ def _load_fim_bundle() -> tuple[Any, Any]:
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    return tokenizer, model
+    return tokenizer, model, torch
 
 
 def _resolve_device(torch_module: Any) -> str:
@@ -206,13 +302,23 @@ def _first_model_device(model: Any) -> Any:
     return next(model.parameters()).device
 
 
-def _fim_prompt(prefix: str, suffix: str, tokenizer: Any) -> str:
-    pre, suf, mid = _fim_tokens()
+def _fim_prompt(
+    prefix: str,
+    suffix: str,
+    tokenizer: Any | None,
+    *,
+    model_name: str | None = None,
+    use_chat_template: bool = True,
+) -> str:
+    pre, suf, mid = _fim_tokens(model_name)
     raw = f"{pre}{prefix}{suf}{suffix}{mid}"
+
+    if tokenizer is None or not use_chat_template:
+        return raw
 
     use_chat = FIM_USE_CHAT_TEMPLATE
     if use_chat == "auto":
-        name = FIM_MODEL.lower()
+        name = (model_name or FIM_MODEL).lower()
         use_chat_template = bool(getattr(tokenizer, "chat_template", None)) and (
             "instruct" in name or "qwen3-coder" in name
         )
@@ -229,11 +335,11 @@ def _fim_prompt(prefix: str, suffix: str, tokenizer: Any) -> str:
     return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
 
-def _fim_tokens() -> tuple[str, str, str]:
+def _fim_tokens(model_name: str | None = None) -> tuple[str, str, str]:
     if FIM_PREFIX_TOKEN and FIM_SUFFIX_TOKEN and FIM_MIDDLE_TOKEN:
         return FIM_PREFIX_TOKEN, FIM_SUFFIX_TOKEN, FIM_MIDDLE_TOKEN
 
-    name = FIM_MODEL.lower()
+    name = (model_name or FIM_MODEL).lower()
     if "starcoder" in name or "bigcode" in name:
         return "<fim_prefix>", "<fim_suffix>", "<fim_middle>"
     return "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"
@@ -592,7 +698,13 @@ def fill(req: FillReq) -> dict[str, Any]:
 def health() -> dict[str, Any]:
     return {
         "ok": True,
+        "fim_backend": FIM_BACKEND,
         "fim_model": FIM_MODEL,
+        "active_fim_model": _active_fim_model_name(),
+        "remote_fim_provider": REMOTE_FIM_PROVIDER,
+        "remote_fim_model": REMOTE_FIM_MODEL,
+        "remote_fim_configured": _remote_fim_configured(),
+        "remote_fim_api_key_present": bool(REMOTE_FIM_API_KEY),
         "target_model": TARGET_MODEL,
         "judge_model": JUDGE_MODEL,
         "verify": VERIFY,

@@ -1,7 +1,5 @@
 fastapi
 uvicorn[standard]
 pydantic
-transformers
-torch
-accelerate
 anthropic
+httpx

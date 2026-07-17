@@ -29,6 +29,9 @@ python -m pip install -r requirements.txt
 uvicorn fill_server:app --reload --port 8000
 ```
 
+`requirements.txt` is the lightweight remote-only install. It does not install
+`torch`, `transformers`, model weights, or GPU packages.
+
 The front end sends only:
 
 ```json
@@ -52,32 +55,81 @@ The server derives `direction` from empty `prefix` / `suffix`, then returns:
 }
 ```
 
-## Configuration
+## Remote-only Backend
 
-Set these in the backend environment:
+Remote FIM is the default. If `FIM_BACKEND` is unset, the server behaves as if
+`FIM_BACKEND=remote` and does not import `torch` or `transformers` at startup.
 
 ```bash
-export FIM_MODEL="Qwen/Qwen2.5-Coder-0.5B"
+cd server
+python -m pip install -r requirements.txt
+
+export FIM_BACKEND=remote
+export REMOTE_FIM_PROVIDER=openai_compatible
+export REMOTE_FIM_BASE_URL="https://your-fim-gateway.example/v1"
+export REMOTE_FIM_MODEL="your-fim-model"
+export REMOTE_FIM_API_KEY="..."      # omit only if your gateway does not require it
+
+export ANTHROPIC_API_KEY="..."       # enables abduction and verification
 export TARGET_MODEL="claude-sonnet-5"
 export JUDGE_MODEL="claude-haiku-4-5-20251001"
-export DEVICE="auto"          # auto, cuda, mps, or cpu
-export ANTHROPIC_API_KEY=...  # enables abduction and verification
+
+uvicorn fill_server:app --reload --port 8000
 ```
 
-`FIM_MODEL` defaults to `Qwen/Qwen2.5-Coder-0.5B`, a small Qwen coder base model
-that supports fill-in-the-middle. Qwen FIM uses:
+The remote FIM backend posts an OpenAI-compatible completions request to
+`/v1/completions` with `model`, `prompt`, `n`, `max_tokens`, `temperature`, and
+`top_p`. If `REMOTE_FIM_BASE_URL` already ends in `/v1` or `/completions`, the
+server preserves that shape.
+
+The prompt sent to the remote model is:
 
 ```text
 <|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>
 ```
 
-For another model family, override the sentinel tokens if needed:
+Real remote FIM requires a model endpoint that understands the configured FIM
+sentinel format. Override the sentinels when using another model family:
+
+Set these in the backend environment:
 
 ```bash
 export FIM_PREFIX_TOKEN="<fim_prefix>"
 export FIM_SUFFIX_TOKEN="<fim_suffix>"
 export FIM_MIDDLE_TOKEN="<fim_middle>"
 ```
+
+FIM sampling uses:
+
+```bash
+export FIM_TEMPERATURE=1.0
+export FIM_TOP_P=0.95
+export ALLOW_MODEL_FALLBACK=1
+```
+
+With `ALLOW_MODEL_FALLBACK=1`, remote FIM errors return deterministic fallback
+spans. With `ALLOW_MODEL_FALLBACK=0`, remote FIM errors surface as `/fill`
+errors.
+
+## Optional Local FIM
+
+The original local transformers path is still available behind
+`FIM_BACKEND=local`:
+
+```bash
+cd server
+python -m pip install -r requirements-local.txt
+
+export FIM_BACKEND=local
+export FIM_MODEL="Qwen/Qwen2.5-Coder-0.5B"
+export DEVICE="auto"          # auto, cuda, mps, or cpu
+
+uvicorn fill_server:app --reload --port 8000
+```
+
+`FIM_MODEL` defaults to `Qwen/Qwen2.5-Coder-0.5B`, a small Qwen coder base model
+that supports fill-in-the-middle. Local mode is the only mode that imports
+`torch` or `transformers`.
 
 ## Verification
 
@@ -91,18 +143,32 @@ neutral badge.
 export VERIFY=0
 ```
 
-## Smoke Test Without Models
+## Smoke Tests
 
 This exercises the backend contract without downloading a transformer model or
 calling a chat API:
 
 ```bash
 cd server
-FIM_MODEL=stub VERIFY=0 uvicorn fill_server:app --port 8000
+FIM_BACKEND=stub VERIFY=0 uvicorn fill_server:app --port 8000
 curl -s -X POST http://127.0.0.1:8000/fill \
   -H 'Content-Type: application/json' \
   -d '{"prefix":"The model refused","suffix":"","n":3,"operator":"fim"}'
 ```
 
-Use the real `FIM_MODEL`, `TARGET_MODEL`, `JUDGE_MODEL`, and API key for research
-runs.
+`FIM_BACKEND=stub` never makes network calls and is suitable for CI/offline
+validation.
+
+For a remote-only startup check without local weights:
+
+```bash
+cd server
+FIM_BACKEND=remote \
+REMOTE_FIM_BASE_URL="http://127.0.0.1:9000/v1" \
+REMOTE_FIM_MODEL="test-fim" \
+VERIFY=0 \
+uvicorn fill_server:app --port 8000
+```
+
+Use a real OpenAI-compatible FIM endpoint plus `ANTHROPIC_API_KEY` for research
+runs with `operator:"fim"` and `operator:"abduction"`.
